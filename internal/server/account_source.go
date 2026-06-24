@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"sync"
@@ -10,6 +11,21 @@ import (
 	"uipath-adapter/internal/auth"
 	pb "uipath-adapter/proto"
 )
+
+// storageSourceID 是本 adapter 在主框架 KV 存储里的命名空间。
+const storageSourceID = "uipath"
+
+// authStateKey 生成 (email, orgID) 维度的存储 key。一个邮箱可对应多个 org。
+func authStateKey(email, orgID string) string {
+	return fmt.Sprintf("auth/%s/%s", email, orgID)
+}
+
+// storedAuthState 是 adapter 自己定义的存储载荷格式（框架不解析）。
+type storedAuthState struct {
+	AccessToken  string `json:"access_token"`
+	RefreshToken string `json:"refresh_token"`
+	UpstreamURL  string `json:"upstream_url"`
+}
 
 // UiPathAccountSource 实现 AccountSourceService
 type UiPathAccountSource struct {
@@ -20,6 +36,14 @@ type UiPathAccountSource struct {
 	mu           sync.RWMutex
 
 	storageClient pb.StorageServiceClient
+
+	// Web session 复用：一次密码登录（AuthenticateWeb）后缓存的 web token + 全部 org。
+	// SupplyAccounts 策略2 据此对每个 org 调 BootstrapOrgToken，避免反复密码登录触发反爬。
+	// 为 nil 时回退到逐账号全量 Authenticate（向后兼容）。
+	webAuth    *auth.UiPathAuth
+	webEmail   string
+	webOrgs    []auth.OrgInfo
+	orgCursor  int
 }
 
 // BaseAccount 基础账号（用于创建多个 session）
@@ -66,6 +90,18 @@ func (s *UiPathAccountSource) AddBaseAccount(email, password, orgID, tenantID st
 	})
 
 	log.Printf("📋 Added base account: %s (org=%s, tenant=%s)", email, orgID, tenantID)
+}
+
+// SetWebSession 注入已建立的 web session（main.go 在启动时 1 次密码登录后调用）。
+// 之后 SupplyAccounts 对每个 org 复用该 session 调 BootstrapOrgToken，不再重复登录。
+func (s *UiPathAccountSource) SetWebSession(mgr *auth.UiPathAuth, email string, orgs []auth.OrgInfo) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.webAuth = mgr
+	s.webEmail = email
+	s.webOrgs = orgs
+	s.orgCursor = 0
+	log.Printf("🌐 Web session injected: %d orgs available for %s", len(orgs), email)
 }
 
 // ListAccounts 列出所有活跃会话
@@ -228,16 +264,20 @@ func (s *UiPathAccountSource) SupplyAccounts(ctx context.Context, req *pb.Supply
 				break
 			}
 
-			loadResp, err := s.storageClient.LoadAuthState(ctx, &pb.LoadAuthStateRequest{
-				Email:    base.Email,
-				OrgId:    base.OrgID,
-				TenantId: base.TenantID,
+			getResp, err := s.storageClient.Get(ctx, &pb.GetRequest{
+				SourceId: storageSourceID,
+				Key:      authStateKey(base.Email, base.OrgID),
 			})
 
-			if err == nil && loadResp.Found {
+			if err == nil && getResp.Found {
 				// 不要恢复已过期的 token：否则客户端拿到的是一个立刻失效的账号
-				if loadResp.ExpiresAt > 0 && time.Unix(loadResp.ExpiresAt, 0).Before(time.Now()) {
-					log.Printf("⏭️  Stored token for %s already expired, skipping restore", base.Email)
+				if getResp.ExpiresAt > 0 && time.Unix(getResp.ExpiresAt, 0).Before(time.Now()) {
+					log.Printf("⏭️  Stored token for %s/%s already expired, skipping restore", base.Email, base.OrgID)
+					continue
+				}
+				var state storedAuthState
+				if err := json.Unmarshal(getResp.Value, &state); err != nil {
+					log.Printf("⚠️  Failed to parse stored token for %s/%s: %v", base.Email, base.OrgID, err)
 					continue
 				}
 				sess := &SessionAccount{
@@ -246,10 +286,10 @@ func (s *UiPathAccountSource) SupplyAccounts(ctx context.Context, req *pb.Supply
 					Password:     base.Password,
 					OrgID:        base.OrgID,
 					TenantID:     base.TenantID,
-					AccessToken:  loadResp.AccessToken,
-					RefreshToken: loadResp.RefreshToken,
-					UpstreamURL:  loadResp.UpstreamUrl,
-					ExpiresAt:    time.Unix(loadResp.ExpiresAt, 0),
+					AccessToken:  state.AccessToken,
+					RefreshToken: state.RefreshToken,
+					UpstreamURL:  state.UpstreamURL,
+					ExpiresAt:    time.Unix(getResp.ExpiresAt, 0),
 					Active:       true,
 				}
 
@@ -262,34 +302,20 @@ func (s *UiPathAccountSource) SupplyAccounts(ctx context.Context, req *pb.Supply
 
 	// 策略2: 创建新会话
 	for len(supplied) < int(req.Count) {
-		base := s.selectBaseAccount()
-		if base == nil {
-			log.Printf("⚠️  No more base accounts available")
-			break
-		}
-
-		log.Printf("🆕 Creating new session for %s", base.Email)
-
-		authMgr, err := auth.NewUiPathAuth(base.Email, base.Password)
+		tokens, sessEmail, sessOrgID, sessTenantID, err := s.bootstrapSession(ctx)
 		if err != nil {
-			log.Printf("❌ Failed to create auth manager: %v", err)
-			break
-		}
-
-		tokens, err := authMgr.Authenticate(ctx)
-		if err != nil {
-			log.Printf("❌ Failed to authenticate %s: %s", base.Email, truncateForLog(err.Error(), 200))
 			// 认证失败就停止本轮补号——不要立即重试同一个账号（会形成紧密重试循环狂打 UiPath，
 			// 曾一次跑出上万次尝试、把日志撑到 GB 级并触发上游限流）。水位监控下个 tick 自然重试，相当于退避。
+			log.Printf("❌ bootstrap stopped: %s", truncateForLog(err.Error(), 200))
 			break
 		}
 
 		sess := &SessionAccount{
-			ID:           fmt.Sprintf("%s-%d", base.Email, time.Now().Unix()),
-			Email:        base.Email,
-			Password:     base.Password,
-			OrgID:        base.OrgID,
-			TenantID:     base.TenantID,
+			ID:           fmt.Sprintf("%s-%d", sessEmail, time.Now().Unix()),
+			Email:        sessEmail,
+			Password:     "",
+			OrgID:        sessOrgID,
+			TenantID:     sessTenantID,
 			AccessToken:  tokens.AccessToken,
 			RefreshToken: tokens.RefreshToken,
 			UpstreamURL:  tokens.UpstreamURL,
@@ -305,7 +331,7 @@ func (s *UiPathAccountSource) SupplyAccounts(ctx context.Context, req *pb.Supply
 			s.saveToStorage(ctx, sess)
 		}
 
-		log.Printf("✅ Created session %s", sess.ID)
+		log.Printf("✅ Created session %s (org=%s)", sess.ID, sessOrgID)
 	}
 
 	log.Printf("✅ Supplied %d accounts (requested %d)", len(supplied), req.Count)
@@ -325,6 +351,54 @@ func (s *UiPathAccountSource) selectBaseAccount() *BaseAccount {
 	}
 	// 简单轮询
 	return s.baseAccounts[len(s.sessions)%len(s.baseAccounts)]
+}
+
+// bootstrapSession 创建一个新 session。
+// 优先路径：复用已建立的 web session，对下一个 org 调 BootstrapOrgToken（无密码登录）。
+// 回退路径：无 web session 时，用单个 base account 跑全量 Authenticate（向后兼容）。
+// 调用者持有 s.mu。
+func (s *UiPathAccountSource) bootstrapSession(ctx context.Context) (*auth.TokenResponse, string, string, string, error) {
+	// 优先：web session 复用
+	if s.webAuth != nil && len(s.webOrgs) > 0 {
+		org := s.webOrgs[s.orgCursor%len(s.webOrgs)]
+		s.orgCursor++
+		log.Printf("🆕 Bootstrapping org %s (%s) via cached web session", org.Name, org.GlobalID)
+		tokens, err := s.webAuth.BootstrapOrgToken(ctx, org)
+		if err != nil {
+			return nil, "", "", "", fmt.Errorf("bootstrap org %s: %w", org.Name, err)
+		}
+		tenantID := "DefaultTenant"
+		if base := s.baseAccountForOrg(org.GlobalID); base != nil && base.TenantID != "" {
+			tenantID = base.TenantID
+		}
+		return tokens, s.webEmail, org.GlobalID, tenantID, nil
+	}
+
+	// 回退：全量 Authenticate（单账号）
+	base := s.selectBaseAccount()
+	if base == nil {
+		return nil, "", "", "", fmt.Errorf("no base accounts available")
+	}
+	log.Printf("🆕 Full authenticate for %s (no web session)", base.Email)
+	authMgr, err := auth.NewUiPathAuth(base.Email, base.Password)
+	if err != nil {
+		return nil, "", "", "", err
+	}
+	tokens, err := authMgr.Authenticate(ctx)
+	if err != nil {
+		return nil, "", "", "", err
+	}
+	return tokens, base.Email, base.OrgID, base.TenantID, nil
+}
+
+// baseAccountForOrg 找出匹配某 orgID 的 base account（用于取 tenant 等附加信息）。
+func (s *UiPathAccountSource) baseAccountForOrg(orgID string) *BaseAccount {
+	for _, b := range s.baseAccounts {
+		if b.OrgID == orgID {
+			return b
+		}
+	}
+	return nil
 }
 
 // truncateForLog 截断过长的错误字符串，避免 auth 失败时把整段 URL/HTML 刷进日志（曾撑爆 /tmp）。
@@ -357,14 +431,21 @@ func (s *SessionAccount) toProto() *pb.AccountInfo {
 }
 
 func (s *UiPathAccountSource) saveToStorage(ctx context.Context, sess *SessionAccount) {
-	_, err := s.storageClient.SaveAuthState(ctx, &pb.SaveAuthStateRequest{
-		Email:        sess.Email,
-		OrgId:        sess.OrgID,
-		TenantId:     sess.TenantID,
+	state := storedAuthState{
 		AccessToken:  sess.AccessToken,
 		RefreshToken: sess.RefreshToken,
-		ExpiresAt:    sess.ExpiresAt.Unix(),
-		UpstreamUrl:  sess.UpstreamURL,
+		UpstreamURL:  sess.UpstreamURL,
+	}
+	raw, err := json.Marshal(state)
+	if err != nil {
+		log.Printf("⚠️  Failed to marshal auth state: %v", err)
+		return
+	}
+	_, err = s.storageClient.Put(ctx, &pb.PutRequest{
+		SourceId:  storageSourceID,
+		Key:       authStateKey(sess.Email, sess.OrgID),
+		Value:     raw,
+		ExpiresAt: sess.ExpiresAt.Unix(),
 	})
 
 	if err != nil {

@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"uipath-adapter/internal/auth"
 	"uipath-adapter/internal/server"
 	pb "uipath-adapter/proto"
 
@@ -52,24 +53,42 @@ func main() {
 	// 创建账号源服务
 	accountSource := server.NewUiPathAccountSource(storageClient)
 
-	// 从环境变量添加基础账号
+	// 从环境变量读取凭据
 	email := os.Getenv("UIPATH_EMAIL")
 	password := os.Getenv("UIPATH_PASSWORD")
-	orgID := os.Getenv("UIPATH_ORG_NAME")
+	envOrgID := os.Getenv("UIPATH_ORG_NAME")
 	tenantID := os.Getenv("UIPATH_TENANT_NAME")
-
-	if orgID == "" {
-		orgID = "pg5001d3a6ef"
+	if envOrgID == "" {
+		envOrgID = "pg5001d3a6ef"
 	}
 	if tenantID == "" {
 		tenantID = "DefaultTenant"
 	}
 
-	if email != "" && password != "" {
-		accountSource.AddBaseAccount(email, password, orgID, tenantID)
-		log.Printf("✅ Added base account: %s", email)
+	if email == "" || password == "" {
+		log.Println("⚠️  No UIPATH_EMAIL/PASSWORD configured; adapter runs without real backend")
 	} else {
-		log.Println("⚠️  No UIPATH_EMAIL/PASSWORD configured")
+		// 1 次密码登录 → 拿到全部 org → 为每个 org 注册 base account + 注入 web session。
+		// 之后 SupplyAccounts 对每个 org 复用 web session 调 BootstrapOrgToken，不再重复登录。
+		authMgr, err := auth.NewUiPathAuth(email, password)
+		if err != nil {
+			log.Printf("❌ Failed to create auth manager: %v (fallback single base account)", err)
+			accountSource.AddBaseAccount(email, password, envOrgID, tenantID)
+		} else {
+			loginCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			orgs, err := authMgr.AuthenticateWeb(loginCtx)
+			cancel()
+			if err != nil || len(orgs) == 0 {
+				log.Printf("⚠️  AuthenticateWeb failed (%v); fallback single base account", err)
+				accountSource.AddBaseAccount(email, password, envOrgID, tenantID)
+			} else {
+				log.Printf("✅ Web login ok: %d orgs visible", len(orgs))
+				for _, org := range orgs {
+					accountSource.AddBaseAccount(email, password, org.GlobalID, tenantID)
+				}
+				accountSource.SetWebSession(authMgr, email, orgs)
+			}
+		}
 	}
 
 	// 创建监听器（双栈 IPv4+IPv6：优先 [::]，失败回退 0.0.0.0）

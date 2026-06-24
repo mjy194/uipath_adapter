@@ -26,6 +26,17 @@ type UiPathAuth struct {
 	password    string
 	httpClient  *http.Client
 	cloudOrigin string
+
+	// Phase 1 web session — 由 AuthenticateWeb 建立，供 BootstrapOrgToken 复用。
+	// 复用 httpClient.Jar（session cookies）是"1 次登录拿 N 个 org token"的关键。
+	webTokens *TokenResponse
+	webReady  bool
+}
+
+// OrgInfo 表示账号可见的一个组织（Phase 2 返回，Phase 3+4 针对单个 org 拿 token）。
+type OrgInfo struct {
+	Name     string
+	GlobalID string
 }
 
 // TokenResponse Token 响应
@@ -79,50 +90,81 @@ const accountOrigin = "https://account.uipath.com"
 // RefreshToken 续期也用同一个 client_id。
 const portalClientID = "1119a927-10ab-4543-bd1a-ad6bfbbc27f4"
 
-// Authenticate 执行完整认证流程（4阶段）
-// Phase 1: Web OAuth PKCE 获取 web token
-// Phase 2: 获取用户组织列表，找到 orgName 和 orgID
-// Phase 3: 第二次 PKCE (client_id=1119a927)，获取 portal service token
-// Phase 4: 发现 AutoPilot URL
+// Authenticate 执行完整认证流程（向后兼容：Phase 1+2 后取第一个 org 跑 Phase 3+4）。
+// 多 org 场景请改用 AuthenticateWeb + 逐个 BootstrapOrgToken。
 func (a *UiPathAuth) Authenticate(ctx context.Context) (*TokenResponse, error) {
-	debug.Println("🔐 Starting UiPath authentication (4 phases)...")
+	debug.Println("🔐 Starting UiPath authentication (full 4 phases, first org)...")
 
-	// Phase 1: Web OAuth PKCE + WS-Federation
+	orgs, err := a.AuthenticateWeb(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if len(orgs) == 0 {
+		return nil, fmt.Errorf("phase2: no orgs found")
+	}
+	debug.Printf("✅ Using first org: name=%s, globalId=%s\n", orgs[0].Name, orgs[0].GlobalID)
+	return a.BootstrapOrgToken(ctx, orgs[0])
+}
+
+// AuthenticateWeb 执行 Phase 1（密码登录）+ Phase 2（列出全部 org）。
+// 成功后 web session 状态缓存在 receiver 上，后续可对任意 org 调 BootstrapOrgToken，
+// 而无需再次密码登录（这是避免触发反爬的关键）。
+// 返回账号可见的全部 org 列表。
+func (a *UiPathAuth) AuthenticateWeb(ctx context.Context) ([]OrgInfo, error) {
 	debug.Println("\n=== Phase 1: Web OAuth PKCE ===")
 	webTokens, err := a.webPasswordAuth(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("phase1 web auth: %w", err)
 	}
+	a.webTokens = webTokens
+	a.webReady = true
 	debug.Printf("✅ Phase 1 done: web token len=%d, id_token len=%d\n",
 		len(webTokens.AccessToken), len(webTokens.IDToken))
 
-	// Phase 2: Fetch user orgs
 	debug.Println("\n=== Phase 2: Fetch User Orgs ===")
-	orgName, orgID, err := a.fetchUserOrgs(ctx, webTokens.AccessToken, webTokens.IDToken)
+	orgs, err := a.fetchUserOrgs(ctx, webTokens.AccessToken, webTokens.IDToken)
 	if err != nil {
 		return nil, fmt.Errorf("phase2 fetch orgs: %w", err)
 	}
-	debug.Printf("✅ Phase 2 done: org=%s id=%s\n", orgName, orgID)
+	debug.Printf("✅ Phase 2 done: %d orgs visible\n", len(orgs))
+	for i, o := range orgs {
+		debug.Printf("   [%d] name=%s, globalId=%s\n", i, o.Name, o.GlobalID)
+	}
+	return orgs, nil
+}
 
-	// Phase 3: Bootstrap portal 1119 token
-	debug.Println("\n=== Phase 3: Bootstrap Portal 1119 Token ===")
-	portalTokens, err := a.bootstrapPortal1119Token(ctx, orgID, webTokens.IDToken)
+// BootstrapOrgToken 对单个 org 执行 Phase 3（portal token）+ Phase 4（发现 upstream URL）。
+// 必须先调用 AuthenticateWeb 建立 web session。复用 Phase 1 的 session cookies，
+// 因此对 N 个 org 只产生 1 次密码登录。
+func (a *UiPathAuth) BootstrapOrgToken(ctx context.Context, org OrgInfo) (*TokenResponse, error) {
+	if !a.webReady || a.webTokens == nil {
+		return nil, fmt.Errorf("web session not established; call AuthenticateWeb first")
+	}
+	debug.Printf("\n=== Phase 3+4: Bootstrap org name=%s globalId=%s ===\n", org.Name, org.GlobalID)
+
+	portalTokens, err := a.bootstrapPortal1119Token(ctx, org.GlobalID, a.webTokens.IDToken)
 	if err != nil {
 		return nil, fmt.Errorf("phase3 bootstrap 1119: %w", err)
 	}
 	debug.Printf("✅ Phase 3 done: portal token len=%d\n", len(portalTokens.AccessToken))
 
-	// Phase 4: Discover AutoPilot URL
-	debug.Println("\n=== Phase 4: Discover AutoPilot URL ===")
-	upstreamURL, err := a.discoverAutopilotURL(ctx, orgName, orgID, portalTokens.AccessToken)
+	upstreamURL, err := a.discoverAutopilotURL(ctx, org.Name, org.GlobalID, portalTokens.AccessToken)
 	if err != nil {
 		return nil, fmt.Errorf("phase4 discover URL: %w", err)
 	}
 	debug.Printf("✅ Phase 4 done: URL=%s\n", upstreamURL)
 
 	portalTokens.UpstreamURL = upstreamURL
-	debug.Printf("\n🎉 Full authentication successful!\n")
 	return portalTokens, nil
+}
+
+// WebTokens 返回 Phase 1 拿到的 web token（含 id_token），供需要复用 web session 的场景。
+// 未建立 web session 时返回 nil。
+func (a *UiPathAuth) WebTokens() *TokenResponse {
+	if !a.webReady {
+		return nil
+	}
+	return a.webTokens
 }
 
 // webPasswordAuth 完整的 Web OAuth PKCE + WS-Federation 流程
@@ -453,9 +495,9 @@ func (a *UiPathAuth) webPasswordAuth(ctx context.Context) (*TokenResponse, error
 	return &tokens, nil
 }
 
-// fetchUserOrgs Phase 2: 获取用户的组织列表，返回第一个 org 的 name 和 globalId
+// fetchUserOrgs Phase 2: 获取用户的组织列表，返回全部 org（不再只取第一个）。
 // 对齐 Rust fetch_web_user_orgs: GET /portal_/api/identity/UserOrgs/UserOrgsLocalByToken
-func (a *UiPathAuth) fetchUserOrgs(ctx context.Context, accessToken, idToken string) (string, string, error) {
+func (a *UiPathAuth) fetchUserOrgs(ctx context.Context, accessToken, idToken string) ([]OrgInfo, error) {
 	doRequest := func(token, tokenType string) ([]byte, int, error) {
 		reqURL := fmt.Sprintf("%s/portal_/api/identity/UserOrgs/UserOrgsLocalByToken", a.cloudOrigin)
 		req, err := http.NewRequestWithContext(ctx, "GET", reqURL, nil)
@@ -480,7 +522,7 @@ func (a *UiPathAuth) fetchUserOrgs(ctx context.Context, accessToken, idToken str
 	// 先用 access_token 试
 	body, status, err := doRequest(accessToken, "Bearer")
 	if err != nil {
-		return "", "", err
+		return nil, err
 	}
 
 	// 若返回 "missing email claim"，用 id_token fallback
@@ -488,12 +530,12 @@ func (a *UiPathAuth) fetchUserOrgs(ctx context.Context, accessToken, idToken str
 		debug.Println("   fetchUserOrgs: access_token failed, retrying with id_token...")
 		body, status, err = doRequest(idToken, "Bearer")
 		if err != nil {
-			return "", "", err
+			return nil, err
 		}
 	}
 
 	if !isSuccess(status) {
-		return "", "", fmt.Errorf("fetch orgs: status %d body=%s", status, string(body[:min(300, len(body))]))
+		return nil, fmt.Errorf("fetch orgs: status %d body=%s", status, string(body[:min(300, len(body))]))
 	}
 
 	// 响应是 []UiPathUserOrg，字段: name, globalId
@@ -512,11 +554,11 @@ func (a *UiPathAuth) fetchUserOrgs(ctx context.Context, accessToken, idToken str
 		if err2 := json.Unmarshal(body, &wrapper); err2 == nil && len(wrapper.Value) > 0 {
 			orgs = wrapper.Value
 		} else {
-			return "", "", fmt.Errorf("parse orgs: %w (body=%s)", err, string(body[:min(300, len(body))]))
+			return nil, fmt.Errorf("parse orgs: %w (body=%s)", err, string(body[:min(300, len(body))]))
 		}
 	}
 	if len(orgs) == 0 {
-		return "", "", fmt.Errorf("no orgs found (body=%s)", string(body[:min(300, len(body))]))
+		return nil, fmt.Errorf("no orgs found (body=%s)", string(body[:min(300, len(body))]))
 	}
 
 	// 打印所有 orgs
@@ -525,9 +567,11 @@ func (a *UiPathAuth) fetchUserOrgs(ctx context.Context, accessToken, idToken str
 		debug.Printf("     [%d] name=%s, globalId=%s\n", i, o.Name, o.GlobalID)
 	}
 
-	org := orgs[0]
-	debug.Printf("   Using org: name=%s, globalId=%s\n", org.Name, org.GlobalID)
-	return org.Name, org.GlobalID, nil
+	result := make([]OrgInfo, 0, len(orgs))
+	for _, o := range orgs {
+		result = append(result, OrgInfo{Name: o.Name, GlobalID: o.GlobalID})
+	}
+	return result, nil
 }
 
 // bootstrapPortal1119Token Phase 3: 第二次 PKCE，复用 session cookies，换取 portal service token
