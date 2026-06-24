@@ -270,6 +270,9 @@ func (a *UiPathAdapter) processRealRequestWithPool(req *pb.UniversalRequest, ctx
 	}()
 
 	uipathClient := client.NewUiPathClient(upstreamURL, accessToken)
+	if req.Context != nil {
+		uipathClient.SetProxy(req.Context.GetProxyUrl())
+	}
 
 	uipathSessionID, err := a.getOrCreateSessionWithClient(ctx, req.RequestId, uipathClient)
 	if err != nil {

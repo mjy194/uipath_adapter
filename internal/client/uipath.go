@@ -10,11 +10,42 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
+	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"uipath-adapter/internal/debug"
 )
+
+// proxyTransports caches one *http.Transport per proxy URL so we don't rebuild
+// dialer/TLS state on every request.
+var proxyTransports sync.Map // string -> *http.Transport
+
+// transportForProxy returns a cached transport routing through proxyURL.
+// Empty/invalid proxyURL falls back to http.DefaultTransport.
+func transportForProxy(proxyURL string) http.RoundTripper {
+	if proxyURL == "" {
+		return http.DefaultTransport
+	}
+	if v, ok := proxyTransports.Load(proxyURL); ok {
+		return v.(*http.Transport)
+	}
+	u, err := url.Parse(proxyURL)
+	if err != nil {
+		return http.DefaultTransport
+	}
+	tr := &http.Transport{
+		Proxy:                http.ProxyURL(u),
+		MaxIdleConns:         100,
+		MaxIdleConnsPerHost:  10,
+		IdleConnTimeout:      90 * time.Second,
+		TLSHandshakeTimeout:  10 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+	}
+	actual, _ := proxyTransports.LoadOrStore(proxyURL, tr)
+	return actual.(*http.Transport)
+}
 
 // UiPathClient UiPath API 客户端
 type UiPathClient struct {
@@ -34,6 +65,15 @@ func NewUiPathClient(baseURL, accessToken string) *UiPathClient {
 			Timeout: 5 * time.Minute,
 		},
 	}
+}
+
+// SetProxy routes outbound requests through proxyURL (scheme://[user:pass@]host:port).
+// Empty proxyURL leaves the default transport (no proxy). Uses a cached transport.
+func (c *UiPathClient) SetProxy(proxyURL string) {
+	if proxyURL == "" {
+		return
+	}
+	c.httpClient.Transport = transportForProxy(proxyURL)
 }
 
 // UiPathRequest UiPath 请求格式
