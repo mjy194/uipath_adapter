@@ -68,27 +68,9 @@ func main() {
 	if email == "" || password == "" {
 		log.Println("⚠️  No UIPATH_EMAIL/PASSWORD configured; adapter runs without real backend")
 	} else {
-		// 1 次密码登录 → 拿到全部 org → 为每个 org 注册 base account + 注入 web session。
-		// 之后 SupplyAccounts 对每个 org 复用 web session 调 BootstrapOrgToken，不再重复登录。
-		authMgr, err := auth.NewUiPathAuth(email, password)
-		if err != nil {
-			log.Printf("❌ Failed to create auth manager: %v (fallback single base account)", err)
-			accountSource.AddBaseAccount(email, password, envOrgID, tenantID)
-		} else {
-			loginCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-			orgs, err := authMgr.AuthenticateWeb(loginCtx)
-			cancel()
-			if err != nil || len(orgs) == 0 {
-				log.Printf("⚠️  AuthenticateWeb failed (%v); fallback single base account", err)
-				accountSource.AddBaseAccount(email, password, envOrgID, tenantID)
-			} else {
-				log.Printf("✅ Web login ok: %d orgs visible", len(orgs))
-				for _, org := range orgs {
-					accountSource.AddBaseAccount(email, password, org.GlobalID, tenantID)
-				}
-				accountSource.SetWebSession(authMgr, email, orgs)
-			}
-		}
+		// 登录窗口保护：先置位 pending，使注册后到 web session 就绪前，框架 5s 水位 ticker
+		// 触发的 SupplyAccounts 不走全量密码登录回退（避免撞反爬）。登录完成后清除。
+		accountSource.SetWebLoginPending(true)
 	}
 
 	// 创建监听器（双栈 IPv4+IPv6：优先 [::]，失败回退 0.0.0.0）
@@ -145,13 +127,52 @@ func main() {
 		},
 	})
 
+	// 注册响应携带框架下发的初始配置（含出站代理）。先于登录应用，
+	// 使后续 AuthenticateWeb 的全部出站请求走代理规避反爬。
+	initialProxy := ""
 	if err != nil {
 		log.Printf("⚠️  Failed to register account source: %v", err)
 		log.Println("   Adapter will run without account pool integration")
 	} else if registerResp.Success {
 		log.Printf("✅ Account source registered: %s", registerResp.Message)
+		if cfg := registerResp.GetConfig(); cfg != nil {
+			initialProxy = cfg.GetProxyUrl()
+			if initialProxy != "" {
+				log.Printf("🔌 Initial outbound proxy from framework: %q", initialProxy)
+			}
+		}
 	} else {
 		log.Printf("⚠️  Registration failed: %s", registerResp.Message)
+	}
+	accountSource.SetProxy(initialProxy)
+
+	// 登录：1 次密码登录拿全部 org → 为每个 org 注册 base account + 注入 web session。
+	// 此时已应用代理，登录出站走代理。失败则回退单 base account。
+	if email != "" && password != "" {
+		authMgr, aerr := auth.NewUiPathAuth(email, password, initialProxy)
+		if aerr != nil {
+			log.Printf("❌ Failed to create auth manager: %v (fallback single base account)", aerr)
+			accountSource.AddBaseAccount(email, password, envOrgID, tenantID)
+		} else {
+			loginCtx, lcancel := context.WithTimeout(context.Background(), 60*time.Second)
+			orgs, lerr := authMgr.AuthenticateWeb(loginCtx)
+			lcancel()
+			if lerr != nil || len(orgs) == 0 {
+				log.Printf("⚠️  AuthenticateWeb failed (%v); fallback single base account", lerr)
+				accountSource.AddBaseAccount(email, password, envOrgID, tenantID)
+			} else {
+				log.Printf("✅ Web login ok: %d orgs visible", len(orgs))
+				for _, org := range orgs {
+					accountSource.AddBaseAccount(email, password, org.GlobalID, tenantID)
+				}
+				accountSource.SetWebSession(authMgr, email, orgs)
+			}
+		}
+		// 登录窗口结束（无论成功失败）：解除 pending，恢复正常补号路径。
+		accountSource.SetWebLoginPending(false)
+
+		// 心跳 goroutine：周期上报存活并接收最新配置（代理）热更新。
+		go runHeartbeat(accountClient, accountSource, "uipath-adapter-1")
 	}
 
 	log.Println("")
@@ -170,6 +191,29 @@ func main() {
 
 	// 阻塞主 goroutine
 	select {}
+}
+
+// runHeartbeat 周期向框架上报存活，并用响应里的最新配置热更新出站代理。
+// 框架据心跳维持实例 active；超时未上报则被 reaper 标记 stale。
+func runHeartbeat(client pb.AccountServiceClient, src *server.UiPathAccountSource, sourceID string) {
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+	for range ticker.C {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		resp, err := client.Heartbeat(ctx, &pb.HeartbeatRequest{
+			SourceId:   sourceID,
+			InstanceId: sourceID,
+			Status:     "active",
+		})
+		cancel()
+		if err != nil {
+			log.Printf("⚠️  Heartbeat failed: %v", err)
+			continue
+		}
+		if cfg := resp.GetConfig(); cfg != nil {
+			src.SetProxy(cfg.GetProxyUrl())
+		}
+	}
 }
 
 // listenDualStack 在指定端口监听，支持 IPv4 与 IPv6 双栈：
