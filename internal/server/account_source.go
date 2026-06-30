@@ -44,6 +44,15 @@ type UiPathAccountSource struct {
 	webEmail   string
 	webOrgs    []auth.OrgInfo
 	orgCursor  int
+
+	// proxyURL：框架在注册响应/心跳中下发的出站代理。登录/续期全程走此代理规避反爬。
+	// 由 SetProxy 热更新；NewUiPathAuth 的两处回退路径据此构造带代理的 auth manager。
+	proxyURL string
+
+	// webLoginPending：注册完成到 SetWebSession 之间的登录窗口标记。
+	// 置位期间 bootstrapSession 不走全量 Authenticate 回退（避免框架 5s 水位 ticker
+	// 在 web session 就绪前触发密码登录撞反爬），返回空让下个 tick 重试。
+	webLoginPending bool
 }
 
 // BaseAccount 基础账号（用于创建多个 session）
@@ -104,6 +113,28 @@ func (s *UiPathAccountSource) SetWebSession(mgr *auth.UiPathAuth, email string, 
 	log.Printf("🌐 Web session injected: %d orgs available for %s", len(orgs), email)
 }
 
+// SetProxy 热更新出站代理（注册响应/心跳下发）。同时对已存活的 web session 调 SetProxy，
+// 使后续 BootstrapOrgToken/续期立即走新代理。空 url = 切回直连。
+func (s *UiPathAccountSource) SetProxy(url string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.proxyURL == url {
+		return
+	}
+	s.proxyURL = url
+	if s.webAuth != nil {
+		s.webAuth.SetProxy(url)
+	}
+	log.Printf("🔌 Outbound proxy updated: %q", url)
+}
+
+// SetWebLoginPending 设置登录窗口标记（main.go 在注册后、登录完成前置位 true，登录后置 false）。
+func (s *UiPathAccountSource) SetWebLoginPending(pending bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.webLoginPending = pending
+}
+
 // ListAccounts 列出所有活跃会话
 func (s *UiPathAccountSource) ListAccounts(ctx context.Context, req *pb.ListAccountsRequest) (*pb.ListAccountsResponse, error) {
 	s.mu.RLock()
@@ -156,7 +187,8 @@ func (s *UiPathAccountSource) RefreshAccount(ctx context.Context, req *pb.Refres
 
 	log.Printf("🔄 Refreshing account %s (%s)", sess.ID, sess.Email)
 
-	authMgr, err := auth.NewUiPathAuth(sess.Email, sess.Password)
+	// 续期同样走框架下发的代理（持有 mu，可直接读 s.proxyURL）。
+	authMgr, err := auth.NewUiPathAuth(sess.Email, sess.Password, s.proxyURL)
 	if err != nil {
 		return &pb.RefreshAccountResponse{Success: false}, err
 	}
@@ -374,13 +406,20 @@ func (s *UiPathAccountSource) bootstrapSession(ctx context.Context) (*auth.Token
 		return tokens, s.webEmail, org.GlobalID, tenantID, nil
 	}
 
+	// 登录窗口保护：注册后到 web session 就绪前，不走全量密码登录回退，
+	// 否则框架 5s 水位 ticker 会在 web session 建立前触发密码登录撞反爬。
+	// 返回空错误让本轮补号无果，下个 tick web session 通常已就绪。
+	if s.webLoginPending {
+		return nil, "", "", "", fmt.Errorf("web login pending, defer fallback authenticate")
+	}
+
 	// 回退：全量 Authenticate（单账号）
 	base := s.selectBaseAccount()
 	if base == nil {
 		return nil, "", "", "", fmt.Errorf("no base accounts available")
 	}
 	log.Printf("🆕 Full authenticate for %s (no web session)", base.Email)
-	authMgr, err := auth.NewUiPathAuth(base.Email, base.Password)
+	authMgr, err := auth.NewUiPathAuth(base.Email, base.Password, s.proxyURL)
 	if err != nil {
 		return nil, "", "", "", err
 	}

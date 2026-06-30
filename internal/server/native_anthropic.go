@@ -15,10 +15,10 @@ func (anthropicNativeHandler) Endpoints() []string { return []string{"messages"}
 
 func (anthropicNativeHandler) Process(adapter *UiPathAdapter, req *pb.NativeRequest, stream pb.AdapterService_ProcessNativeServer) error {
 	var in struct {
-		Model     string `json:"model"`
-		MaxTokens int32  `json:"max_tokens"`
-		Stream    bool   `json:"stream"`
-		System    string `json:"system"`
+		Model     string      `json:"model"`
+		MaxTokens int32       `json:"max_tokens"`
+		Stream    bool        `json:"stream"`
+		System    interface{} `json:"system"` // string or []SystemBlock (Anthropic allows both)
 		Messages  []struct {
 			Role    string      `json:"role"`
 			Content interface{} `json:"content"`
@@ -32,7 +32,7 @@ func (anthropicNativeHandler) Process(adapter *UiPathAdapter, req *pb.NativeRequ
 	univ := &pb.UniversalRequest{
 		RequestId: requestID(req.RequestId),
 		Model:     in.Model,
-		System:    in.System,
+		System:    nativeContentText(in.System),
 		Config:    &pb.GenerationConfig{MaxTokens: in.MaxTokens, Stream: req.Stream || in.Stream},
 		Context:   req.Context,
 		Tools:     anthropicNativeTools(in.Tools),
