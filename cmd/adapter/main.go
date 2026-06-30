@@ -19,14 +19,14 @@ import (
 )
 
 const (
-	defaultPort = 50051
+	defaultPort = 0 // 0 = auto-assign available port
 )
 
 func main() {
 	log.Println("🚀 UiPath Adapter Starting...")
 	log.Println("=" + string(make([]byte, 60)))
 
-	// 读取端口
+	// 读取端口（0 表示自动分配）
 	port := defaultPort
 	if portEnv := os.Getenv("PORT"); portEnv != "" {
 		fmt.Sscanf(portEnv, "%d", &port)
@@ -74,9 +74,18 @@ func main() {
 	}
 
 	// 创建监听器（双栈 IPv4+IPv6：优先 [::]，失败回退 0.0.0.0）
+	// port=0 时自动分配可用端口
 	listener, err := listenDualStack(port)
 	if err != nil {
 		log.Fatalf("❌ Failed to listen: %v", err)
+	}
+
+	// 获取实际分配的端口（port=0 时这里会得到动态端口）
+	actualPort := port
+	if port == 0 {
+		if tcpAddr, ok := listener.Addr().(*net.TCPAddr); ok {
+			actualPort = tcpAddr.Port
+		}
 	}
 
 	// 创建 gRPC 服务器
@@ -92,7 +101,7 @@ func main() {
 	// 注册 AccountSourceService
 	pb.RegisterAccountSourceServiceServer(grpcServer, accountSource)
 
-	log.Printf("✅ UiPath Adapter started on port %d", port)
+	log.Printf("✅ UiPath Adapter started on port %d", actualPort)
 	log.Println("📡 Services: AdapterService, AccountSourceService")
 
 	// 先启动本机 gRPC 服务，再向主框架注册。
@@ -104,7 +113,7 @@ func main() {
 		}
 	}()
 
-	if err := waitForPort(fmt.Sprintf("127.0.0.1:%d", port), 5*time.Second); err != nil {
+	if err := waitForPort(fmt.Sprintf("127.0.0.1:%d", actualPort), 5*time.Second); err != nil {
 		log.Fatalf("❌ Adapter gRPC service not ready: %v", err)
 	}
 
@@ -116,7 +125,7 @@ func main() {
 	registerResp, err := accountClient.RegisterAccountSource(ctx, &pb.RegisterSourceRequest{
 		SourceId:     "uipath-adapter-1",
 		Provider:     "uipath",
-		CallbackAddr: fmt.Sprintf("127.0.0.1:%d", port),
+		CallbackAddr: fmt.Sprintf("127.0.0.1:%d", actualPort),
 		Capabilities: []string{"auto_refresh", "health_check", "supply"},
 		Watermark: &pb.WatermarkConfig{
 			MinAccounts:     2,
