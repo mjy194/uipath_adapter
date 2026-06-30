@@ -26,6 +26,7 @@ type UiPathAuth struct {
 	password    string
 	httpClient  *http.Client
 	cloudOrigin string
+	proxyURL    string // 出站代理；空 = 直连。登录/续期全程走此代理以规避反爬。
 
 	// Phase 1 web session — 由 AuthenticateWeb 建立，供 BootstrapOrgToken 复用。
 	// 复用 httpClient.Jar（session cookies）是"1 次登录拿 N 个 org token"的关键。
@@ -49,39 +50,62 @@ type TokenResponse struct {
 	UpstreamURL  string `json:"-"` // 内部字段：AutoPilot API 的 base URL
 }
 
-// NewUiPathAuth 创建认证管理器
-func NewUiPathAuth(email, password string) (*UiPathAuth, error) {
+// NewUiPathAuth 创建认证管理器。proxyURL 非空时，登录/续期的全部出站请求走该代理
+// （scheme://[user:pass@]host:port），以规避 UiPath 登录端点的反爬限制。
+func NewUiPathAuth(email, password, proxyURL string) (*UiPathAuth, error) {
 	jar, err := cookiejar.New(nil)
 	if err != nil {
 		return nil, err
-	}
-
-	// 强制使用 IPv4，避免 IPv6 连通性问题
-	dialer := &net.Dialer{
-		Timeout:   30 * time.Second,
-		KeepAlive: 30 * time.Second,
-	}
-	transport := &http.Transport{
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			return dialer.DialContext(ctx, "tcp4", addr)
-		},
-		TLSHandshakeTimeout:   10 * time.Second,
-		ResponseHeaderTimeout: 30 * time.Second,
 	}
 
 	return &UiPathAuth{
 		email:       email,
 		password:    password,
 		cloudOrigin: "https://cloud.uipath.com",
+		proxyURL:    proxyURL,
 		httpClient: &http.Client{
 			Jar:       jar,
 			Timeout:   60 * time.Second,
-			Transport: transport,
+			Transport: newAuthTransport(proxyURL),
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
 				return http.ErrUseLastResponse // 不自动跟随重定向
 			},
 		},
 	}, nil
+}
+
+// newAuthTransport 构造登录用 transport：强制 IPv4（规避 IPv6 连通性问题），
+// proxyURL 非空时叠加出站代理。proxyURL 解析失败时回退为无代理（仅记录），不影响 IPv4 强制。
+func newAuthTransport(proxyURL string) *http.Transport {
+	dialer := &net.Dialer{
+		Timeout:   30 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	tr := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return dialer.DialContext(ctx, "tcp4", addr)
+		},
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+	}
+	if proxyURL != "" {
+		if u, err := url.Parse(proxyURL); err == nil {
+			tr.Proxy = http.ProxyURL(u)
+		} else {
+			debug.Printf("⚠️  invalid proxy_url %q, auth runs direct: %v\n", proxyURL, err)
+		}
+	}
+	return tr
+}
+
+// SetProxy 热更新出站代理：重建 transport（保留强制 IPv4），但保留现有 Jar，
+// 使已建立的 web session（cookies）继续有效。空 proxyURL = 切回直连。
+func (a *UiPathAuth) SetProxy(proxyURL string) {
+	if a.proxyURL == proxyURL {
+		return
+	}
+	a.proxyURL = proxyURL
+	a.httpClient.Transport = newAuthTransport(proxyURL)
 }
 
 const accountOrigin = "https://account.uipath.com"
